@@ -9,13 +9,13 @@ Two modes:
 import asyncio
 import html
 import re
-import time
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
 from .base import ImageResult, SourceError
+from .http import Throttle, fetch, json_body
 
 Mode = Literal["files", "pages"]
 
@@ -51,10 +51,8 @@ class MediaWikiSource:
         self.default = default
         self.description = description
         self.license_override = license_override
-        self.min_interval = min_interval
         self.timeout = timeout
-        self._lock = asyncio.Lock()
-        self._last_request = 0.0
+        self.throttle = Throttle(min_interval)
 
     async def search(self, query: str, limit: int) -> list[ImageResult]:
         if self.mode == "files":
@@ -136,40 +134,20 @@ class MediaWikiSource:
 
     async def _get(self, params: dict) -> dict:
         params = {"action": "query", "format": "json", "formatversion": 2, **params}
-        for attempt in range(2):  # one retry on 429 / 5xx
-            await self._wait_turn()
-            try:
-                response = await self.client.get(self.api_url, params=params, timeout=self.timeout)
-            except httpx.TimeoutException as exc:
-                raise SourceError("timeout") from exc
-            except httpx.HTTPError as exc:
-                raise SourceError(f"request failed: {exc.__class__.__name__}") from exc
-
-            if response.status_code == 429 or response.status_code >= 500:
-                if attempt == 0:
-                    await asyncio.sleep(_retry_delay(response))
-                    continue
+        for attempt in range(2):
+            response = await fetch(
+                self.client, "GET", self.api_url, params=params, throttle=self.throttle, timeout=self.timeout
+            )
             if response.status_code != 200:
                 raise SourceError(f"HTTP {response.status_code}")
-            try:
-                data = response.json()
-            except ValueError as exc:
-                raise SourceError("response was not JSON") from exc
+            data = json_body(response)
             if "error" in data:
                 if attempt == 0 and data["error"].get("code") in RETRYABLE_API_ERRORS:
                     await asyncio.sleep(1.0)
                     continue
                 raise SourceError(data["error"].get("info", "API error"))
             return data
-        raise AssertionError("unreachable")
-
-    async def _wait_turn(self) -> None:
-        """Space requests to this source at least `min_interval` seconds apart."""
-        async with self._lock:
-            wait = self._last_request + self.min_interval - time.monotonic()
-            if wait > 0:
-                await asyncio.sleep(wait)
-            self._last_request = time.monotonic()
+        raise SourceError(data["error"].get("info", "API error"))
 
 
 def _pages_in_order(data: dict) -> list[dict]:
@@ -199,10 +177,3 @@ def _meta_text(meta: dict, key: str) -> str | None:
         return None
     text = html.unescape(re.sub(r"<[^>]+>", "", str(value)))
     return " ".join(text.split()) or None
-
-
-def _retry_delay(response: httpx.Response) -> float:
-    try:
-        return min(float(response.headers.get("Retry-After", 1)), 5.0)
-    except ValueError:
-        return 1.0

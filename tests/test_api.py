@@ -6,7 +6,8 @@ from fastapi.testclient import TestClient
 from scav.api import create_app
 from scav.storage import Storage, StorageError
 
-from conftest import COMMONS_API, MEMORY_ALPHA_API, WIKIPEDIA_API, load_fixture, wikipedia_responder
+from conftest import (COMMONS_API, MEMORY_ALPHA_API, OPENVERSE_API, WIKIPEDIA_API, load_fixture,
+                      public_resolver, wikipedia_responder)
 
 JPEG = b"\xff\xd8\xff\xe0 fake jpeg bytes"
 
@@ -17,6 +18,7 @@ def mocked():
     with respx.mock(assert_all_called=False) as router:
         router.get(COMMONS_API).respond(json=load_fixture("commons.json"))
         router.get(WIKIPEDIA_API).mock(side_effect=wikipedia_responder)
+        router.get(OPENVERSE_API).respond(json=load_fixture("openverse.json"))
         router.get(url__startswith="https://upload.wikimedia.org/").respond(
             content=JPEG, headers={"content-type": "image/jpeg"}
         )
@@ -25,7 +27,7 @@ def mocked():
 
 @pytest.fixture
 def api(tmp_path):
-    with TestClient(create_app(storage_dir=tmp_path)) as client:
+    with TestClient(create_app(storage_dir=tmp_path, resolve=public_resolver, scrape_interval=0)) as client:
         yield client
 
 
@@ -33,9 +35,10 @@ def test_health(api):
     assert api.get("/health").json() == {"status": "ok"}
 
 
-def test_sources_lists_memory_alpha_as_opt_in(api):
+def test_sources_lists_opt_in_sources(api):
     sources = {s["name"]: s["default"] for s in api.get("/sources").json()}
-    assert sources == {"commons": True, "wikipedia": True, "memory-alpha": False}
+    assert sources == {"commons": True, "wikipedia": True, "memory-alpha": False, "openverse": True, "web": False,
+                       "scrape": False}
 
 
 def test_search_requires_q(api):
@@ -52,7 +55,7 @@ def test_search_default_sources(api, mocked):
 
     assert body["query"] == "Shatner"
     assert body["errors"] == {}
-    assert [r["source"] for r in body["results"]] == ["commons"] * 3 + ["wikipedia"] * 2
+    assert [r["source"] for r in body["results"]] == ["commons"] * 3 + ["wikipedia"] * 2 + ["openverse"] * 3
     first = body["results"][0]
     assert first["license"] == "CC BY-SA 4.0"
     assert first["author"] == "FlugKerl2"
@@ -67,7 +70,7 @@ def test_second_identical_search_makes_no_http_request(api, mocked):
     body = api.get("/search", params={"q": "Shatner"}).json()
 
     assert mocked.calls.call_count == calls
-    assert len(body["results"]) == 5
+    assert len(body["results"]) == 8
 
 
 def test_failing_source_does_not_fail_request(api, mocked):
@@ -132,39 +135,84 @@ def test_api_key_required_when_set(tmp_path, mocked):
 
 # Storage safety checks, tested directly
 
+URL = "https://images.example.org/a.jpg"
 
-async def test_download_refuses_other_hosts(tmp_path, client):
-    storage = Storage(tmp_path, client, {"upload.wikimedia.org"})
-    for url in ["https://example.com/a.jpg", "http://upload.wikimedia.org/a.jpg", "file:///etc/passwd"]:
-        with pytest.raises(StorageError, match="host not allowed"):
-            await storage.download(url)
+
+def fake_dns(table):
+    async def resolve(host):
+        if host not in table:
+            raise OSError("no such host")
+        return table[host]
+    return resolve
+
+
+@pytest.mark.parametrize("url, addresses", [
+    ("http://127.0.0.1/a.jpg", None),
+    ("https://[::1]/a.jpg", None),
+    ("https://10.0.0.5/a.jpg", None),
+    ("https://192.168.1.1/a.jpg", None),
+    ("https://localhost/a.jpg", ["127.0.0.1"]),
+    ("https://router.example/a.jpg", ["192.168.0.1"]),
+    ("https://sneaky.example/a.jpg", ["93.184.216.34", "10.1.2.3"]),  # any private address fails
+])
+async def test_download_refuses_private_hosts(tmp_path, client, url, addresses):
+    host = httpx.URL(url).host
+    storage = Storage(tmp_path, client, resolve=fake_dns({host: addresses} if addresses else {}))
+    with pytest.raises(StorageError, match="host not public"):
+        await storage.download(url)
+
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://example.org/a.jpg"])
+async def test_download_refuses_non_web_urls(tmp_path, client, url):
+    with pytest.raises(StorageError, match="not a web URL"):
+        await Storage(tmp_path, client, resolve=public_resolver).download(url)
+
+
+async def test_download_reports_unresolvable_host(tmp_path, client):
+    with pytest.raises(StorageError, match="cannot resolve"):
+        await Storage(tmp_path, client, resolve=fake_dns({})).download(URL)
 
 
 @respx.mock
-async def test_download_does_not_follow_redirects(tmp_path, client):
-    respx.get("https://upload.wikimedia.org/a.jpg").respond(302, headers={"location": "http://127.0.0.1/x"})
-    storage = Storage(tmp_path, client, {"upload.wikimedia.org"})
+async def test_download_follows_redirect_to_public_host(tmp_path, client):
+    respx.get(URL).respond(302, headers={"location": "https://cdn.example.org/real.jpg"})
+    respx.get("https://cdn.example.org/real.jpg").respond(content=JPEG, headers={"content-type": "image/jpeg"})
 
-    with pytest.raises(StorageError, match="HTTP 302"):
-        await storage.download("https://upload.wikimedia.org/a.jpg")
+    stored = await Storage(tmp_path, client, resolve=public_resolver).download(URL)
+
+    assert (tmp_path / stored.filename).read_bytes() == JPEG
+
+
+@respx.mock
+async def test_download_refuses_redirect_to_private_host(tmp_path, client):
+    route = respx.get(URL).respond(302, headers={"location": "http://127.0.0.1:8000/images/x"})
+
+    with pytest.raises(StorageError, match="host not public: 127.0.0.1"):
+        await Storage(tmp_path, client, resolve=public_resolver).download(URL)
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_download_gives_up_after_too_many_redirects(tmp_path, client):
+    respx.get(URL).respond(302, headers={"location": URL})
+
+    with pytest.raises(StorageError, match="too many redirects"):
+        await Storage(tmp_path, client, resolve=public_resolver).download(URL)
 
 
 @respx.mock
 async def test_download_enforces_size_cap(tmp_path, client):
-    respx.get("https://upload.wikimedia.org/a.jpg").respond(
-        content=b"x" * 100, headers={"content-type": "image/jpeg"}
-    )
-    storage = Storage(tmp_path, client, {"upload.wikimedia.org"}, max_bytes=50)
+    respx.get(URL).respond(content=b"x" * 100, headers={"content-type": "image/jpeg"})
+    storage = Storage(tmp_path, client, resolve=public_resolver, max_bytes=50)
 
     with pytest.raises(StorageError, match="larger than"):
-        await storage.download("https://upload.wikimedia.org/a.jpg")
+        await storage.download(URL)
     assert list(tmp_path.iterdir()) == []
 
 
 @respx.mock
 async def test_download_rejects_non_images(tmp_path, client):
-    respx.get("https://upload.wikimedia.org/a.jpg").respond(text="<html>", headers={"content-type": "text/html"})
-    storage = Storage(tmp_path, client, {"upload.wikimedia.org"})
+    respx.get(URL).respond(text="<html>", headers={"content-type": "text/html"})
 
     with pytest.raises(StorageError, match="not an image"):
-        await storage.download("https://upload.wikimedia.org/a.jpg")
+        await Storage(tmp_path, client, resolve=public_resolver).download(URL)
