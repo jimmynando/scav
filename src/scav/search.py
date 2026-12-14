@@ -36,20 +36,13 @@ async def search(
 
     results: list[ImageResult] = []
     errors: dict[str, str] = {}
-    seen_urls: set[str] = set()
-    allowed = {normalize_type(t) for t in types}
     for source, outcome in zip(sources, outcomes):
         if isinstance(outcome, str):
             errors[source.name] = outcome
-            continue
-        for result in outcome:
-            # Wikipedia lead images are often Commons files: keep the first copy
-            if result.url in seen_urls:
-                continue
-            if result.width < min_width or file_type(result) not in allowed:
-                continue
-            seen_urls.add(result.url)
-            results.append(result)
+        else:
+            results.extend(outcome)
+    # Wikipedia lead images are often Commons files: dedupe keeps the first copy
+    results = filter_results(results, min_width=min_width, types=types)
 
     if best and results:
         results = [max(results, key=lambda r: rank_key(r, query))]
@@ -73,6 +66,22 @@ async def _from_source(source: Source, query: str, limit: int, cache: Cache | No
     return results
 
 
+def filter_results(
+    results: list[ImageResult], *, min_width: int = 0, types: tuple[str, ...] = DEFAULT_TYPES
+) -> list[ImageResult]:
+    """Drop duplicates (same URL), images narrower than min_width, and file types not in `types`."""
+    allowed = {normalize_type(t) for t in types}
+    kept, seen_urls = [], set()
+    for result in results:
+        kind = file_type(result)
+        # An unknown type is kept: the download checks the real content type anyway
+        if result.url in seen_urls or result.width < min_width or (kind is not None and kind not in allowed):
+            continue
+        seen_urls.add(result.url)
+        kept.append(result)
+    return kept
+
+
 def rank_key(result: ImageResult, query: str) -> tuple[int, int, int]:
     """Higher is better: title match first, then a known free license, then size."""
     title, wanted = _words(_drop_extension(result.title)), _words(query)
@@ -86,11 +95,12 @@ def rank_key(result: ImageResult, query: str) -> tuple[int, int, int]:
     return match, free, result.width * result.height
 
 
-def file_type(result: ImageResult) -> str:
+def file_type(result: ImageResult) -> str | None:
+    """"jpg", "png", ... from the MIME type or the URL's extension; None if neither says."""
     if result.mime in MIME_TO_TYPE:
         return MIME_TO_TYPE[result.mime]
-    suffix = PurePosixPath(urlsplit(result.url).path).suffix.lstrip(".").lower()
-    return normalize_type(suffix)
+    suffix = PurePosixPath(urlsplit(result.url).path).suffix
+    return normalize_type(suffix) if suffix else None
 
 
 def normalize_type(name: str) -> str:

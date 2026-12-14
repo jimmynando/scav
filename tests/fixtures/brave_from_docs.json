@@ -1,0 +1,32 @@
+{
+  "type": "images",
+  "query": {"original": "USS Enterprise NCC-1701", "spellcheck_off": false, "show_strict_warning": false},
+  "results": [
+    {
+      "type": "image_result",
+      "title": "USS Enterprise (NCC-1701) - Star Trek Wiki",
+      "url": "https://example-fan-wiki.org/wiki/USS_Enterprise_(NCC-1701)",
+      "source": "example-fan-wiki.org",
+      "page_fetched": "2026-11-02T10:15:00Z",
+      "thumbnail": {"src": "https://imgs.search.brave.com/abc123/rs:fit:500:0:0/g:ce/enterprise.jpg", "width": 500, "height": 281},
+      "properties": {"url": "https://images.example-fan-wiki.org/enterprise-1701.jpg", "placeholder": "https://imgs.search.brave.com/abc123/q:5/enterprise.jpg", "width": 1920, "height": 1080},
+      "meta_url": {"scheme": "https", "netloc": "example-fan-wiki.org", "hostname": "example-fan-wiki.org", "favicon": "https://imgs.search.brave.com/fav/example.png", "path": "› wiki › USS_Enterprise"},
+      "confidence": "high"
+    },
+    {
+      "type": "image_result",
+      "title": "Enterprise model at the museum",
+      "url": "https://example-museum.org/collection/enterprise-model",
+      "source": "example-museum.org",
+      "thumbnail": {"src": "https://imgs.search.brave.com/def456/rs:fit:500:0:0/g:ce/model.png"},
+      "properties": {"url": "https://example-museum.org/media/model.png"},
+      "confidence": "medium"
+    },
+    {
+      "type": "image_result",
+      "title": "Result with no image URL",
+      "url": "https://example.org/page"
+    }
+  ],
+  "extra": {"might_be_offensive": false}
+}

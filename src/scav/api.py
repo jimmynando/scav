@@ -14,7 +14,9 @@ from pydantic import BaseModel
 from . import search as search_module
 from .cache import Cache
 from .sources.base import ImageResult
-from .sources.registry import IMAGE_HOSTS, VERSION, build_sources, make_client
+from .sources.registry import VERSION, build_sources, make_client
+from .net import Resolver, resolve_host
+from .scrape import PageScraper, ScrapeError
 from .storage import Storage, StorageError
 
 DOWNLOAD_CONCURRENCY = 4
@@ -40,6 +42,12 @@ class SearchOut(BaseModel):
     errors: dict[str, str]
 
 
+class ScrapeOut(BaseModel):
+    url: str
+    results: list[ImageOut]
+    errors: dict[str, str]
+
+
 class SourceOut(BaseModel):
     name: str
     default: bool
@@ -51,11 +59,14 @@ def create_app(
     api_key: str | None = None,
     storage_dir: Path = Path("storage"),
     client: httpx.AsyncClient | None = None,
+    resolve: Resolver = resolve_host,
+    scrape_interval: float = 1.0,  # seconds between requests to the same site
 ) -> FastAPI:
     client = client or make_client()
-    sources = build_sources(client)
+    scraper = PageScraper(client, resolve=resolve, per_site_interval=scrape_interval)
+    sources = build_sources(client, scraper)
     cache = Cache(storage_dir / "cache.sqlite")
-    storage = Storage(storage_dir / "images", client, IMAGE_HOSTS)
+    storage = Storage(storage_dir / "images", client, resolve=resolve)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -82,7 +93,7 @@ def create_app(
     async def search(
         q: str = Query(min_length=1, description="Search term"),
         sources_param: str | None = Query(
-            None, alias="sources", description="Comma-separated; default: commons,wikipedia"
+            None, alias="sources", description="Comma-separated; default: commons,wikipedia,openverse"
         ),
         limit: int = Query(10, ge=1, le=50, description="Results per source"),
         min_width: int = Query(0, ge=0, description="Drop images narrower than this"),
@@ -104,6 +115,27 @@ def create_app(
         if download and results:
             await _download_all(storage, results, images, errors)
         return SearchOut(query=q, results=images, errors=errors)
+
+    @protected.get("/scrape", response_model=ScrapeOut, response_model_exclude_unset=True)
+    async def scrape(
+        url: str = Query(min_length=1, description="Web page to pull images from"),
+        limit: int = Query(50, ge=1, le=500, description="At most this many images"),
+        min_width: int = Query(0, ge=0, description="Drop images declared narrower than this"),
+        types: str = Query(",".join(search_module.DEFAULT_TYPES), description="Allowed formats"),
+        download: bool = Query(False, description="Store images locally and add stored_url"),
+    ):
+        try:
+            found = await scraper.scrape(url)
+        except ScrapeError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        results = search_module.filter_results(
+            found, min_width=min_width, types=tuple(t for t in types.split(",") if t.strip())
+        )[:limit]
+        images = [_to_out(r) for r in results]
+        errors: dict[str, str] = {}
+        if download and results:
+            await _download_all(storage, results, images, errors)
+        return ScrapeOut(url=url, results=images, errors=errors)
 
     @protected.get("/images/{name}")
     def get_image(name: str):
