@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from scav!")
+"""scav: search images by term across MediaWiki sites."""
